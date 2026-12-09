@@ -5,10 +5,6 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-enum class ListType { ALLOW, BLOCK, ONLINE }
-
-data class NumberEntry(val key: String, val type: ListType, val label: String)
-
 /** [toVoicemail] = a chamada foi silenciada e mandada ao correio de voz da operadora. */
 data class BlockedCall(
     val id: Long,
