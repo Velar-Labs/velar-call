@@ -7,25 +7,13 @@ import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Phone
 
-sealed class Decision {
-    data class Allow(val reason: String) : Decision()
-    data class Block(val reason: String) : Decision()
-}
-
 /**
  * Regras de bloqueio, em ordem de prioridade. Um contato da agenda SEMPRE toca,
  * a não ser que você o tenha bloqueado manualmente.
  *
- *  1. Proteção desligada             -> permite
- *  2. Número oculto                  -> bloqueia só se "bloquear ocultos" estiver ligado (padrão: desligado)
- *  3. Lista permitida do app         -> permite
- *  4. Bloqueado manualmente          -> bloqueia (vale até para contatos)
- *  5. Contato da agenda              -> permite   <-- antes de qualquer bloqueio automático
- *  6. Origem falsificada (operadora) -> bloqueia (se ativado)
- *  7. Lista online / prefixo suspeito -> bloqueia (se ativado)
- *  8. Prefixo de telemarketing 0303  -> bloqueia (se ativado)
- *  9. Mesmo desconhecido de novo em 3 min -> permite (se ativado)
- * 10. Desconhecido (fora da agenda)  -> bloqueia (se ativado e com acesso à agenda)
+ * A lógica pura vive em [DecisionRules] (testável com JUnit comum, sem Android).
+ * Esta classe só junta o que depende do aparelho — agenda, banco e relógio —
+ * e delega a decisão.
  */
 class CallDecider(private val context: Context) {
 
@@ -98,67 +86,42 @@ class CallDecider(private val context: Context) {
         ignoreMasterSwitch: Boolean = false,
         checkRepeat: Boolean = false,
     ): Decision {
-        if (!settings.protectionOn && !ignoreMasterSwitch) return Decision.Allow("Proteção desligada")
-
         val key = PhoneNumbers.key(raw)
-        if (key.isEmpty()) {
-            // Sem número não dá para saber se é um contato, então ocultos só são
-            // bloqueados quando você pede. Padrão desligado para nunca barrar um conhecido.
-            return if (settings.blockHidden) Decision.Block("Número oculto")
-            else Decision.Allow("Número oculto (permitido)")
-        }
-
-        val entries = db.find(key)
-
-        // 1. Você liberou este número -> toca.
-        entries.firstOrNull { it.type == ListType.ALLOW }?.let {
-            return Decision.Allow(if (it.label.isNotBlank()) "Permitido: ${it.label}" else "Lista permitida")
-        }
-        // 2. Você bloqueou este número -> bloqueia (vale até para contatos).
-        entries.firstOrNull { it.type == ListType.BLOCK }?.let {
-            return Decision.Block(if (it.label.isNotBlank()) "Bloqueado: ${it.label}" else "Bloqueado por você")
-        }
-        // 3. É um contato da agenda -> SEMPRE toca (antes de qualquer bloqueio automático).
-        val (isContact, name) = resolveContact(raw, key)
-        if (isContact) {
-            return Decision.Allow(if (!name.isNullOrBlank()) "Contato: $name" else "Contato da agenda")
-        }
-
-        // --- a partir daqui, só números que não são contatos ---
-        if (spoofed && settings.blockSpoofed) return Decision.Block("Origem falsificada")
-        if (settings.useOnlineList) {
-            entries.firstOrNull { it.type == ListType.ONLINE }?.let {
-                return Decision.Block(if (it.label.isNotBlank()) "Lista online: ${it.label}" else "Lista online")
-            }
-            settings.onlinePrefixes.firstOrNull { p -> p.isNotBlank() && key.startsWith(p) }?.let {
-                return Decision.Block("Prefixo suspeito $it")
-            }
-        }
-        if (settings.blockTelemarketingPrefix && key.startsWith("0303")) {
-            return Decision.Block("Telemarketing (0303)")
-        }
-        settings.blockedPrefixes.firstOrNull { it.isNotBlank() && key.startsWith(it) }?.let {
-            return Decision.Block("Prefixo bloqueado $it")
-        }
-        if (settings.quietHoursEnabled &&
-            QuietHours.isActiveOn(
-                QuietHours.nowMinutes(), settings.quietStart, settings.quietEnd,
-                QuietHours.today(), settings.quietDays
-            )
-        ) {
-            return Decision.Block("Horário silencioso")
-        }
-        if (checkRepeat && settings.allowRepeatCaller) {
+        // Sem número não há o que buscar no banco nem na agenda.
+        val entries = if (key.isEmpty()) emptyList() else db.find(key)
+        val (isContact, name) = if (key.isEmpty()) false to null else resolveContact(raw, key)
+        // A checagem de repetição só consulta o histórico quando pedida e ativada.
+        val repeatedRecently = if (checkRepeat && settings.allowRepeatCaller) {
             val since = System.currentTimeMillis() - Settings.REPEAT_WINDOW_MS
-            if (db.blockedNumbersSince(since).any { PhoneNumbers.key(it) == key }) {
-                return Decision.Allow("Ligou de novo em poucos minutos")
-            }
-        }
-        if (settings.blockUnknown) {
-            // Sem acesso à agenda não dá para saber quem é contato: não bloqueia, para não barrar conhecidos.
-            return if (hasContactsPermission()) Decision.Block("Fora da agenda")
-            else Decision.Allow("Desconhecido (sem acesso à agenda)")
-        }
-        return Decision.Allow("Desconhecido")
+            db.blockedNumbersSince(since).any { PhoneNumbers.key(it) == key }
+        } else false
+        return DecisionRules.decide(
+            CallInput(
+                key = key,
+                protectionOn = settings.protectionOn,
+                ignoreMasterSwitch = ignoreMasterSwitch,
+                blockHidden = settings.blockHidden,
+                entries = entries,
+                isContact = isContact,
+                contactName = name,
+                spoofed = spoofed,
+                blockSpoofed = settings.blockSpoofed,
+                useOnlineList = settings.useOnlineList,
+                onlinePrefixes = settings.onlinePrefixes,
+                blockTelemarketingPrefix = settings.blockTelemarketingPrefix,
+                blockedPrefixes = settings.blockedPrefixes,
+                quietHoursEnabled = settings.quietHoursEnabled,
+                quietStart = settings.quietStart,
+                quietEnd = settings.quietEnd,
+                quietDays = settings.quietDays,
+                nowMinutes = QuietHours.nowMinutes(),
+                today = QuietHours.today(),
+                checkRepeat = checkRepeat,
+                allowRepeatCaller = settings.allowRepeatCaller,
+                repeatedRecently = repeatedRecently,
+                blockUnknown = settings.blockUnknown,
+                hasContactsPermission = hasContactsPermission(),
+            )
+        )
     }
 }
